@@ -839,7 +839,9 @@ transports strictly by role:
      `tx_index < last_tx_index` and mutations do not commute, rebuild that pool
      via a block-pinned `eth_call` at `BLOCK_END` before opening search.
 2. **Handle reverted transactions carefully at `TXN_END`.**
-   - When `TXN_END` reports a reverted transaction, discard all staged
+   - Store `receipt.status` from `TXN_EVM_OUTPUT` for each transaction.
+     `TXN_END` has an empty payload and marks the end of that transaction's
+     events. At `TXN_END`, if the stored status is false, discard all staged
      application logs and state deltas from that transaction—**but always retain
      the sender's real post-transaction nonce and native `MON` balance**, since
      gas limit and nonce were still consumed.
