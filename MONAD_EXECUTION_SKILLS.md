@@ -395,6 +395,50 @@ Common mistakes:
 - Warming venues only inside a reverting probe frame.
 - Benchmarking gas with default Ethereum gas tables.
 
+### CLMM Hot-Path Execution & Storage Seeding Under MIP-8
+
+Active concentrated-liquidity market makers (Uniswap v3 and v4 on Monad) face two
+Monad-specific amplification effects under MIP-8 and full-`gas_limit` billing:
+
+1. **Seed and verify pool state with `extsload` / batched `eth_getStorageAt`, never per-tick `eth_call` loops:**
+   - Walking `[MIN_TICK, MAX_TICK]` through per-tick view calls (`ticks()` /
+     `tickBitmap()`) burns hundreds of RPC round trips. Instead, read raw
+     storage pinned to a single confirmed block hash:
+     - **Uniswap v4 (`PoolManager`):** Call `extsload(bytes32[])` (batching
+       up to `1,000` slots inside a single `eth_call`) to fetch `Slot0`,
+       `liquidity`, the active `tickBitmap` words, and then only the initialized
+       tick `liquidityNet`/`liquidityGross` slots in a couple of RPC round trips.
+     - **Uniswap v3:** Batch `eth_getStorageAt` directly on slots `(0, 4, 5, 6)`,
+       keeping JSON-RPC batches capped at **`<= 100` calls per HTTP batch**
+       (Monad RPC endpoints reject `1,000`-item JSON-RPC batches).
+   - Reserve full-range tick sweeps for cold startup or state-mismatch repair;
+     restrict periodic boundary checks to a narrow window around spot (e.g.,
+     `tick ± 500` ticks).
+2. **Replace separate cancel + place transactions with atomic single-`unlock()` delta netting:**
+   - Canceling a resting range position (`burn` + `collect`) and submitting a
+     replacement (`mint`) as two separate transactions pays two base transaction
+     fees, doubles token transfer overhead, exposes your quote to mid-update
+     adverse selection, and pays **`10,100` cold account + `8,100` cold MIP-8
+     page loads** twice across `PoolManager`/pool/token storage.
+   - Inside a single Uniswap v4 `PoolManager.unlock()` callback, execute the
+     burn and new mint sequentially so ERC-20 and native `MON` deltas net to a
+     single `settle()` / `take()` per currency before exiting. `PoolManager`,
+     pool state, token contracts, and executor Page 0 stay warm across both
+     operations, sharply lowering `gas_limit` under Monad's no-refund model.
+3. **Use non-reverting post-only guards and custody-isolated auto-burn:**
+   - Check `slot0` tick inside the unlock/mint path (respecting straight vs.
+     inverted token orientation) and emit a lightweight rejection event on a
+     confirmed receipt when a replacement would cross instead of reverting. This
+     keeps the existing parent position resting and avoids opaque revert
+     debugging while still paying bounded, deterministic `gas_limit`.
+   - Hold token inventory and native `MON` quoting capital inside a pre-funded
+     executor contract while keeping only gas `MON` on hot EOAs (preventing
+     inventory flows from colliding with `10 MON` reserve-balance checks). On
+     every observed pool `Swap` log, compare the post-swap tick against active
+     ranges and immediately submit an urgent burn/cancel (`auto-burn`) as soon
+     as a swap moves strictly past a resting position's far edge, locking in
+     the fill and accrued LP fees before mean reversion unwinds it.
+
 ---
 
 ## 5. Validator Topology & Determining The Block Inclusion Deadline
@@ -653,6 +697,40 @@ and MEV yield while powering your RPC rate limit.
      (`your_committed_shMON / total_policy_stake`). Committing more `shMON`
      increases your allowable RPS/RPM; uncommitting lowers or revokes access.
 
+### Low-RTT Submission & Proposed-Block Ingestion Over RPC
+
+Even without a colocated full node's shared-memory ring, two RPC-level patterns
+cut significant round-trip latency from order entry and state ingestion:
+
+1. **Single-RTT receipt delivery via EIP-7966 (`eth_sendRawTransactionSync`):**
+   - Instead of calling `eth_sendRawTransaction` and polling
+     `eth_getTransactionReceipt` across multiple HTTP round trips, submit
+     signed RLP transactions via **`eth_sendRawTransactionSync`** on supporting
+     Monad RPC endpoints. The node holds the connection open and returns the
+     final receipt as soon as the block executes (bounded by a ~`5 s` node
+     timeout on Monad).
+   - **Isolation & fallback discipline:** Dispatch every synchronous send on
+     its own async task or dedicated worker thread/HTTP connection so one
+     in-flight 300–600 ms hold never head-of-line blocks concurrent EOAs or
+     subsequent nonces. If an endpoint answers `-32601` (`Method not found`),
+     switch that endpoint cleanly to async `eth_sendRawTransaction` +
+     `eth_getTransactionReceipt` polling; on a sync timeout (`error.code == 4`)
+     or connection drop, resend the identical signed raw bytes once via
+     `eth_sendRawTransaction` (`"already known"` idempotently confirms mempool
+     admission) and poll by the precomputed `keccak256(raw_tx)` hash.
+2. **Speculative proposed-block logs via `eth_getBlockReceipts` + `logsBloom` (never `eth_getLogs`):**
+   - Subscribing to `monadNewHeads` surfaces `Proposed` headers **`~560–570 ms`
+     p50** ahead of `Finalized`, with receipts available **`~21 ms` p50 (`~49 ms`
+     p99)** after header arrival.
+   - **Never call `eth_getLogs` on newly proposed blocks over load-balanced
+     RPCs.** On Monad mainnet, a backend node behind a load balancer that has
+     not yet executed the proposal silently answers `eth_getLogs` (even by
+     `blockHash`) with **`[]` and no error** on **6–17% of proposed blocks**,
+     including blocks containing **20–180 logs**—indistinguishable from a quiet
+     block. Instead, fetch **`eth_getBlockReceipts(blockHash)`** (which returns
+     `null` on unexecuted nodes), verify completeness against the header's
+     `logsBloom` (Section 8), and filter logs locally.
+
 ### Recommended Node-Less Stack
 
 Pair **Moose (`https://api.moose.trade`)** with **FastLane RPC
@@ -661,8 +739,10 @@ Pair **Moose (`https://api.moose.trade`)** with **FastLane RPC
 1. Pull execution-time adaptive swap calldata from Moose (so stale off-chain
    pool data does not hurt your execution).
 2. Sign the transaction locally with your own nonce and Type 2 fee caps.
-3. Broadcast immediately over your personalized FastLane RPC endpoint for the
-   lowest hosted submission latency on Monad.
+3. Broadcast immediately via `eth_sendRawTransactionSync` (on isolated per-tx
+   tasks/connections, with `eth_sendRawTransaction` fallback) over your
+   personalized FastLane RPC endpoint for the lowest hosted submission and
+   receipt latency on Monad.
 
 When your strategy grows to require shared-memory execution events, custom
 low-level DEX/CLOB indexing, or direct FastLane top-of-block auction
@@ -819,9 +899,9 @@ transports strictly by role:
 | Role | Transport | Why |
 | --- | --- | --- |
 | Authoritative real-time state (logs, storage writes, tracked EOA nonces/balances, consensus lifecycle) | **Execution-Event Shared-Memory Ring** (official C/C++/Rust SDK) | Zero JSON/hex serialization, zero HTTP/WS framing, transaction-granular streaming directly from `monad-execution`. |
-| Proposal head metadata (`baseFeePerGas`, block hash/number, `BlockID`) | **Local WebSocket (`monadNewHeads`)** | Lightweight metadata stream only; avoid heavy `eth_subscribe("logs")` or `eth_call` over WS. |
-| Cold-start snapshots, fork-pinned recovery, non-event venue `eth_call`s | **Local HTTP JSON-RPC (read pool)** | Bounded concurrency with separate high-gas (`> 8.1M`) admission limits. |
-| Transaction submission (`eth_sendRawTransaction`) | **Dedicated Local HTTP JSON-RPC client** | Isolates raw tx broadcast from `eth_call` bursts so reads never head-of-line block sends. |
+| Proposal head metadata (`baseFeePerGas`, block hash/number, `BlockID`, `logsBloom`) | **Local or Hosted WebSocket (`monadNewHeads`)** | Lightweight metadata stream only; when ingesting proposed logs over RPC without shared memory, pair with `eth_getBlockReceipts` (below) rather than `eth_getLogs`. |
+| Cold-start snapshots, fork-pinned recovery, CLMM storage seeding (`extsload` / `eth_getStorageAt`) | **Dedicated Read HTTP JSON-RPC pool** | Separate high-gas (`> 8.1M`) pool; batch `extsload` up to `1,000` slots per `eth_call` or `eth_getStorageAt` at `<= 100` items per HTTP batch pinned to one block hash. |
+| Transaction submission (`eth_sendRawTransactionSync` / `eth_sendRawTransaction`) | **Isolated Per-Tx Async / Pooled HTTP Submit Clients** | Give each in-flight EIP-7966 sync send its own async task/connection (and never share with `eth_call` bursts) so awaiting one block's receipt never head-of-line blocks concurrent EOAs or later nonces. |
 
 ### Critical Execution-Event Mechanics & Quirks
 
@@ -890,6 +970,39 @@ transports strictly by role:
      continuity failure: keep the cursor and connection open without skipping
      ahead until events resume.
 
+### RPC Fallback: Proposed-Block Receipts, `logsBloom`, & Batched Seeding
+
+When running without a colocated shared-memory execution-event ring (consuming
+`monadNewHeads` over RPC/WS):
+
+1. **Fetch `eth_getBlockReceipts` and verify `logsBloom` instead of `eth_getLogs`:**
+   - `Proposed` heads arrive **`~560–570 ms` p50** ahead of `Finalized`, and
+     complete receipts are typically readable **`~21 ms` p50 (`~49 ms` p99)**
+     after the proposal header.
+   - Behind load-balanced RPCs, querying `eth_getLogs` (even by `blockHash`) on
+     a newly proposed block silently returns `[]` with no error on **6–17% of
+     proposed blocks** (including blocks containing `20–180` logs) whenever a
+     backend node has not executed that proposal yet.
+   - Instead, call **`eth_getBlockReceipts(blockHash)`**, which returns `null`
+     from unexecuted nodes so your reader knows to retry (e.g., every `~25 ms`
+     up to a `~300 ms` proposal deadline before falling back to `Finalized`).
+   - Before accepting a receipt array, verify every receipt's `blockHash`,
+     compute the **bitwise OR of all receipt `logsBloom` fields**, and require
+     exact equality with `header.logsBloom`. Partial or stale answers fail the
+     bloom equality check and trigger a retry; once verified, filter locally by
+     contract address and indexed topics in `(transactionIndex, logIndex)` order.
+   - Always reconcile speculative proposed updates against the canonical
+     `Finalized` block once it arrives: a bloom collision can mask a missing
+     receipt whose addresses/topics overlap another transaction, and abandoned
+     proposals (empirically `~1` per `~2.4` days on mainnet) require snapshotting
+     and resyncing back to finalized state.
+2. **Batch CLMM storage seeding pinned to a single block hash:**
+   - Read Uniswap v4 `PoolManager` state via batched `extsload(bytes32[])` (`<= 1,000`
+     slots per `eth_call`) and Uniswap v3 state via batched `eth_getStorageAt`
+     (`<= 100` calls per JSON-RPC batch, respecting Monad RPC batch caps)
+     instead of per-tick `eth_call` loops. Pass the exact same `blockHash` /
+     `blockNumber` across every batch so concurrent blocks never split a seed.
+
 ---
 
 ## 9. Additional High-Frequency Trading Concepts & Footguns
@@ -910,6 +1023,14 @@ transports strictly by role:
   bump) **and** a `maxPriorityFeePerGas` at least as high as the pending
   transaction's tip. Never sign a replacement with a lower tip just because the
   new trade needs less priority—the pool will reject it.
+- **Local nonce allocation with hole reuse:** When dispatching concurrent sends
+  on an isolated per-tx async task/thread (such as blocking EIP-7966
+  `eth_sendRawTransactionSync` calls), fetch `eth_getTransactionCount(eoa, "pending")`
+  once at startup and allocate nonces locally. If nonce `k` fails pre-inclusion
+  (non-nonce refusal) while `k+1` is already live in flight, **reuse hole `k`**
+  instead of refetching `"pending"` (which would collide with `k+1`). Only wait
+  for in-flight sends to quiesce and refetch from chain on an explicit nonce
+  error.
 
 ### Reorgs (Up To 2 Blocks) & Fork-Pinned Recovery
 
@@ -962,7 +1083,9 @@ order-book snapshots, and trade logs for backtesting and post-trade forensics.
   flushes on your critical submission path. Pre-compile local pool curves and
   deterministic gas models asynchronously off the hot path so submission only
   finalizes parameters, signs locally, and fires on a dedicated HTTP submit
-  client.
+  client—preferring EIP-7966 `eth_sendRawTransactionSync` (isolated per-tx
+  task/connection, with `-32601` fallback to async `eth_sendRawTransaction` and
+  idempotent resend + receipt polling on code-`4` timeouts).
 
 ### Transaction Types & Chain IDs
 
@@ -1008,9 +1131,14 @@ Before proposing, shipping, or debugging Monad trading code, verify every item:
   - [ ] Ephemeral state uses transient storage (`TSTORE`/`TLOAD`).
   - [ ] `receive()` touches zero cold storage slots and makes zero external
         calls (survives `WMON.withdraw`'s `2,300`-gas stipend).
+  - [ ] Active CLMM executors use single-`unlock()` delta netting for quote
+        replacements (saving cold `10,100`/`8,100` MIP-8 loads vs. separate burn
+        + mint txs), non-reverting post-only guards, pre-funded inventory custody
+        isolated from EOA `10 MON` reserve gas, and swap-triggered `auto-burn`
+        on full range crossings.
   - [ ] Gas benchmarks run on a **MIP-8 (`MONAD_TEN`)** Foundry release or live
         Monad fork, never default Ethereum gas tables.
-- **Node-Less Stack (Moose + FastLane RPC)**
+- **Node-Less Stack (Moose, FastLane RPC & Speculative RPC Ingestion)**
   - [ ] Moose integrations read `spender` dynamically from `GET /v1/config`,
         send strictly the four allowed fields to `POST /v1/quote`, preserve
         `to`/`data`/`value`/`gas`, respect the `20 s` quote expiry and edge rate
@@ -1018,6 +1146,16 @@ Before proposing, shipping, or debugging Monad trading code, verify every item:
   - [ ] FastLane RPC endpoints are backed by active `shMON` committed to the
         FastLane RPC policy at `https://shmonad.xyz/rpc`, with token URLs kept
         private.
+  - [ ] Order submission uses isolated per-tx EIP-7966
+        `eth_sendRawTransactionSync` clients (never head-of-line blocking
+        concurrent EOAs or nonces), handles `-32601` fallback and code-`4`
+        idempotent resend + receipt polling, and reuses local nonce holes on
+        non-nonce refusals.
+  - [ ] Proposed-block RPC ingestion (`monadNewHeads`) uses
+        `eth_getBlockReceipts(blockHash)` with bitwise-OR `logsBloom` equality
+        checks and `Finalized` reconciliation—never `eth_getLogs` on proposed
+        blocks—and CLMM seeding batches `extsload` (`<= 1,000` slots) or
+        `eth_getStorageAt` (`<= 100` calls/HTTP batch) pinned to one block hash.
 - **Self-Hosted Node, OS & Execution Events**
   - [ ] Leader schedule is refreshed frequently (`<= 1 s` TTL) from the FastLane
         leader API, failing conservatively if stale, and matched on
@@ -1052,6 +1190,7 @@ Before proposing, shipping, or debugging Monad trading code, verify every item:
 - MIP-8 specification (Page-ified Storage State): https://github.com/monad-crypto/MIPs/blob/main/MIPs/MIP-8.md
 - Monad reserve balance: https://docs.monad.xyz/developer-essentials/reserve-balance
 - EIP-7702 on Monad: https://docs.monad.xyz/developer-essentials/eip-7702
+- EIP-7966 (`eth_sendRawTransactionSync`): https://eips.ethereum.org/EIPS/eip-7966
 - Monad historical data retention: https://docs.monad.xyz/developer-essentials/historical-data
 - Monad real-time data sources: https://docs.monad.xyz/monad-arch/realtime-data/data-sources
 - Monad execution events overview: https://docs.monad.xyz/execution-events
